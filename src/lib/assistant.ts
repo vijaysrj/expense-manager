@@ -1,5 +1,6 @@
 import Anthropic from "@anthropic-ai/sdk";
 import { betaZodOutputFormat } from "@anthropic-ai/sdk/helpers/beta/zod";
+import { GoogleGenAI, type Content, type Part } from "@google/genai";
 import { z } from "zod";
 import { CATEGORIES } from "./categories";
 import { APP_TIMEZONE, todayISO, weekdayName } from "./dates";
@@ -12,6 +13,12 @@ const CITY = process.env.APP_CITY || "";
 
 // Accept either name for the key; ANTHROPIC_KEY is also common.
 const client = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY || process.env.ANTHROPIC_KEY });
+
+// Logging and bill photos use Gemini when a Gemini key is set (cheaper); otherwise they fall back to Claude.
+// Smart advice always uses Claude.
+const GEMINI_KEY = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY;
+const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-2.5-flash";
+const gemini = GEMINI_KEY ? new GoogleGenAI({ apiKey: GEMINI_KEY }) : null;
 
 const DATE = z.string().describe("A date as YYYY-MM-DD.");
 
@@ -132,6 +139,15 @@ export async function interpretMessage(
   const text = `Current date: ${today} (${weekdayName(today)}), timezone ${APP_TIMEZONE}.\n\nRecent expenses (newest first):\n${recentBlock}\n\n${
     image ? `The user sent a photo of a bill.${message ? ` Their note: ${message}` : " No note."}` : `User message: ${message}`
   }`;
+  if (gemini) {
+    try {
+      return await interpretWithGemini(gemini, text, history, image);
+    } catch (err) {
+      // Keep the chat working if Gemini is down or the key is wrong: fall back to Claude.
+      console.error("Gemini failed, falling back to Claude:", err);
+    }
+  }
+
   const messages: Anthropic.Beta.BetaMessageParam[] = [
     ...history.map((t) => ({ role: t.role, content: t.content })),
     {
@@ -161,6 +177,46 @@ export async function interpretMessage(
     throw new Error(`Assistant returned no parseable output (stop_reason: ${response.stop_reason})`);
   }
   return response.parsed_output;
+}
+
+// Gemini takes plain JSON Schema; drop the $schema marker it doesn't need.
+const INTERPRET_JSON_SCHEMA: Record<string, unknown> = z.toJSONSchema(InterpretOutput, { target: "draft-2020-12" });
+delete INTERPRET_JSON_SCHEMA.$schema;
+
+async function interpretWithGemini(
+  ai: GoogleGenAI,
+  text: string,
+  history: HistoryTurn[],
+  image?: BillImage,
+): Promise<InterpretResult> {
+  const parts: Part[] = image ? [{ inlineData: { mimeType: image.mediaType, data: image.data } }, { text }] : [{ text }];
+  const contents: Content[] = [
+    ...history.map((t) => ({ role: t.role === "assistant" ? "model" : "user", parts: [{ text: t.content }] })),
+    { role: "user", parts },
+  ];
+  const response = await ai.models.generateContent({
+    model: GEMINI_MODEL,
+    contents,
+    config: {
+      systemInstruction: SYSTEM_PROMPT,
+      responseMimeType: "application/json",
+      responseJsonSchema: INTERPRET_JSON_SCHEMA,
+      maxOutputTokens: 4096,
+      // A little thinking helps with dates like "last Friday"; keep it small to stay cheap.
+      thinkingConfig: { thinkingBudget: 1024 },
+    },
+  });
+  const raw = response.text;
+  if (!raw) {
+    const reason = response.promptFeedback?.blockReason || response.candidates?.[0]?.finishReason;
+    if (reason === "SAFETY" || reason === "PROHIBITED_CONTENT" || reason === "BLOCKLIST") {
+      return { new_expenses: [], updates: [], delete_ids: [], report: null, advice: null, reply: "Sorry, I couldn't process that message. Could you rephrase it?" };
+    }
+    throw new Error(`Gemini returned no output (reason: ${reason ?? "unknown"})`);
+  }
+  const parsed = InterpretOutput.safeParse(JSON.parse(raw));
+  if (!parsed.success) throw new Error(`Gemini output didn't match the schema: ${parsed.error.message}`);
+  return parsed.data;
 }
 
 const AdviceOutput = z.object({

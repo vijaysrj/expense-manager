@@ -32,6 +32,7 @@ The **History** page lists every expense by month with totals, and any entry can
 2. In the project's **Storage** tab, add a **Neon** Postgres database and connect it. This sets `DATABASE_URL`.
 3. In **Settings → Environment Variables**, add:
    - `ANTHROPIC_API_KEY`: your key from console.anthropic.com
+  - `GEMINI_API_KEY` (optional, recommended): a key from aistudio.google.com/apikey. When set, logging and bill photos use Gemini (`GEMINI_MODEL`, default `gemini-2.5-flash`), which is cheaper; smart advice keeps using Claude
    - `APP_PASSWORD`: the passcode you'll sign in with
    - `AUTH_SECRET`: a long random string (`openssl rand -hex 32`)
 4. Redeploy. Tables are created automatically on first use.
